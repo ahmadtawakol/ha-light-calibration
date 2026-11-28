@@ -36,6 +36,11 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MIN_KELVIN = 2000
+# Requests to a light that is already on are held this long and only the last
+# one is sent. Adaptive Lighting, sleep-mode switches, intensity dials and
+# mirrors can each fire within half a second of one another; some fixtures
+# (Govee over LAN) flash when commands arrive that close together.
+COALESCE_SECONDS = 0.3
 DEFAULT_MAX_KELVIN = 6500
 
 
@@ -90,6 +95,8 @@ class CalibratedLight(LightEntity):
         )
         self._enabled = self._session.enabled if self._session else True
         self._empty = CalibrationProfile([])
+        self._pending: dict[str, Any] | None = None
+        self._pending_handle = None
 
     # ------------------------------------------------------------------ setup
     async def async_added_to_hass(self) -> None:
@@ -255,6 +262,7 @@ class CalibratedLight(LightEntity):
             self._attr_color_temp_kelvin = int(kelvin)
             self._attr_rgb_color = None
 
+        was_on = self._attr_is_on and self.hass.states.is_state(self._target, STATE_ON)
         self._attr_brightness = int(round(brightness))
         self._attr_is_on = True
         data["brightness_pct"] = out_pct
@@ -269,16 +277,44 @@ class CalibratedLight(LightEntity):
             self._target,
             {k: v for k, v in data.items() if k != ATTR_ENTITY_ID},
         )
-        await self.hass.services.async_call(
-            "light", "turn_on", data, blocking=False, context=self._context
-        )
+        context = self._context
+        self._cancel_pending()
+        if was_on:
+            # Already on: hold briefly, so a burst of adjustments reaches the
+            # fixture as one command. Turning on is never delayed.
+            self._pending = data
+            self._pending_handle = self.hass.loop.call_later(
+                COALESCE_SECONDS, lambda: self.hass.async_create_task(self._async_flush(context))
+            )
+        else:
+            await self.hass.services.async_call(
+                "light", "turn_on", data, blocking=False, context=context
+            )
         self.async_write_ha_state()
+
+    @callback
+    def _cancel_pending(self) -> None:
+        if self._pending_handle is not None:
+            self._pending_handle.cancel()
+            self._pending_handle = None
+        self._pending = None
+
+    async def _async_flush(self, context) -> None:
+        data, self._pending, self._pending_handle = self._pending, None, None
+        if data is not None:
+            await self.hass.services.async_call(
+                "light", "turn_on", data, blocking=False, context=context
+            )
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_pending()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         data: dict[str, Any] = {ATTR_ENTITY_ID: self._target}
         if ATTR_TRANSITION in kwargs:
             data[ATTR_TRANSITION] = kwargs[ATTR_TRANSITION]
         self._attr_is_on = False
+        self._cancel_pending()
         await self.hass.services.async_call(
             "light", "turn_off", data, blocking=False, context=self._context
         )
