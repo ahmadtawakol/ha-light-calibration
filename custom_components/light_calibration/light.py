@@ -229,6 +229,15 @@ class CalibratedLight(LightEntity):
         if ATTR_RGB_COLOR in kwargs:
             requested_rgb, level = split_level(tuple(kwargs[ATTR_RGB_COLOR]))
             brightness *= level
+        elif (
+            ATTR_COLOR_TEMP_KELVIN not in kwargs
+            and self._attr_color_mode == ColorMode.RGB
+            and self._attr_rgb_color is not None
+        ):
+            # A turn_on that names no colour (a motion light re-sending "on",
+            # say) keeps the colour the light is showing, rather than falling
+            # through to the kelvin default and flashing it white.
+            requested_rgb = tuple(self._attr_rgb_color)
 
         brightness_pct = max(1.0, min(100.0, brightness / 255.0 * 100.0))
         data: dict[str, Any] = {ATTR_ENTITY_ID: self._target}
