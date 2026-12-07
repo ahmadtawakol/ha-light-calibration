@@ -24,10 +24,12 @@ from .color_math import (
     apply_tint,
     apply_tint_v1,
     clamp,
+    color_distance,
     corrected_brightness_factor,
     corrected_rgb,
     hs_to_rgb,
     kelvin_to_rgb,
+    nearest_kelvin,
     relative_luminance,
     rgb_to_hs,
     rgb_to_kelvin,
@@ -173,6 +175,12 @@ KELVIN_SPAN = 1500.0
 # Chosen so the full 1-100% range spans about the same distance as it did on the
 # old linear scale, keeping the balance between the two axes where it was.
 BRIGHTNESS_SPAN = (100.0 ** (1 / 3) - 1.0) / 2.0
+
+# How far a white command can read back from the white path and still be taken
+# for that white, on a 0-255 scale. Kelvin is scanned in 5K steps and channels
+# are 8-bit, so an exact white reads back up to about 5 away; a colour command
+# lands 10 or more away. Ties go to white, which is what most requests are.
+READBACK_SLACK = 5.0
 
 
 def _brightness_axis(brightness: float) -> float:
@@ -498,3 +506,48 @@ class CalibrationProfile:
         shift, sat_scale, bright_scale = self.color_correction(hue, brightness)
         out = hs_to_rgb((hue + shift) % 360.0, clamp(sat * sat_scale, 0.0, 100.0))
         return out, int(round(clamp(brightness * bright_scale, 1, 100)))
+
+    # ------------------------------------------------------------ the reverse
+    # A fixture's state read back as the request that would have produced it.
+    # Only needed when there is no request to report, e.g. straight after a
+    # restart. Each one is a nearest-match scan over the forward function,
+    # because the correction depends on the very value being solved for.
+
+    def request_for_command(
+        self, rgb: tuple[int, int, int], brightness: float
+    ) -> tuple[float | None, tuple[int, int, int] | None]:
+        """``command_for_rgb`` / ``command_for_kelvin`` run backwards.
+
+        Returns ``(kelvin, None)`` if a white request explains ``rgb``, otherwise
+        ``(None, colour)``. Both paths are inverted, run forwards again, and
+        compared by how closely each reproduces ``rgb``. Distance from the
+        blackbody curve cannot decide it: tint pushes corrected whites well off
+        that curve on purpose, and a desaturated red lands right on its warm end.
+        """
+        kelvin = nearest_kelvin(
+            lambda k: color_distance(self.command_for_kelvin(k, brightness)[0], rgb)
+        )
+        white_miss = color_distance(self.command_for_kelvin(kelvin, brightness)[0], rgb)
+
+        colour = rgb
+        if self.color_points:
+            hue, sat = rgb_to_hs(rgb)
+
+            def miss(asked: float) -> float:
+                shift, _, _ = self.color_correction(asked, brightness)
+                return _hue_gap((asked + shift) % 360.0, hue)
+
+            asked = min((h / 2.0 for h in range(720)), key=miss)
+            _, sat_scale, _ = self.color_correction(asked, brightness)
+            colour = hs_to_rgb(asked, clamp(sat / (sat_scale or 1.0), 0.0, 100.0))
+        colour_miss = color_distance(self.command_for_rgb(colour, brightness)[0], rgb)
+
+        if white_miss <= colour_miss + READBACK_SLACK:
+            return kelvin, None
+        return None, colour
+
+    def kelvin_for_kelvin_command(self, kelvin: float, brightness: float) -> float:
+        """``kelvin_command_for_kelvin`` run backwards, for a tunable-white fixture."""
+        return nearest_kelvin(
+            lambda k: abs(self.kelvin_command_for_kelvin(k, brightness)[0] - kelvin)
+        )

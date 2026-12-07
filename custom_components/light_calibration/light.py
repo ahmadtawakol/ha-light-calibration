@@ -15,7 +15,7 @@ from homeassistant.components.light import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_ENTITY_ID, STATE_ON, STATE_UNAVAILABLE
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
@@ -36,6 +36,8 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MIN_KELVIN = 2000
+# What a turn_on that names no colour gets when there is no colour to keep.
+DEFAULT_KELVIN = 2700
 # Requests to a light that is already on are held this long and only the last
 # one is sent. Adaptive Lighting, sleep-mode switches, intensity dials and
 # mirrors can each fire within half a second of one another; some fixtures
@@ -89,6 +91,9 @@ class CalibratedLight(LightEntity):
         self._attr_color_temp_kelvin: int | None = None
         self._attr_rgb_color: tuple[int, int, int] | None = None
         self._attr_is_on = False
+        # False until something asks us for a colour: until then the colour we
+        # report is read back from the fixture rather than remembered.
+        self._requested = False
 
         self._session: CalibrationSession | None = hass.data.get(DOMAIN, {}).get(
             entry.entry_id
@@ -151,7 +156,9 @@ class CalibratedLight(LightEntity):
 
         Colour and brightness keep whatever was last *requested* of us -- that
         is the whole point: the numbers you asked for are the numbers you see,
-        even though the fixture is being driven with different ones.
+        even though the fixture is being driven with different ones. Before
+        anything has asked (straight after a restart) the colour is read back
+        from the fixture instead -- see _derive_color.
         """
         state = self.hass.states.get(self._target)
         if state is None:
@@ -162,8 +169,40 @@ class CalibratedLight(LightEntity):
             return
         if self._attr_brightness is None:
             self._attr_brightness = state.attributes.get(ATTR_BRIGHTNESS)
-        if self._attr_color_temp_kelvin is None:
-            self._attr_color_temp_kelvin = state.attributes.get(ATTR_COLOR_TEMP_KELVIN)
+        if not self._requested:
+            self._derive_color(state)
+
+    @callback
+    def _derive_color(self, state: State) -> None:
+        """Report the request that would have left the fixture as it is.
+
+        The drive path in async_turn_on run backwards: a colour-capable fixture
+        is always sent RGB and a tunable-white one a kelvin, so that is what is
+        read back and un-corrected. Copying the fixture's own colour_temp_kelvin
+        instead reported color_mode color_temp with no colour temperature at
+        all, because the fixture it came from is sitting in rgb mode.
+        """
+        profile = self._active_profile
+        level = state.attributes.get(ATTR_BRIGHTNESS) or 255
+        brightness_pct = max(1.0, level / 255.0 * 100.0)
+        kelvin, rgb = None, None
+        if capability.supports_color(self.hass, self._target):
+            if raw := state.attributes.get(ATTR_RGB_COLOR):
+                kelvin, rgb = profile.request_for_command(
+                    split_level(tuple(raw))[0], brightness_pct
+                )
+        elif raw := state.attributes.get(ATTR_COLOR_TEMP_KELVIN):
+            kelvin = profile.kelvin_for_kelvin_command(raw, brightness_pct)
+
+        if rgb is not None:
+            self._attr_color_mode = ColorMode.RGB
+            self._attr_rgb_color = rgb
+            self._attr_color_temp_kelvin = None
+        else:
+            # Nothing to read back: report what a turn_on naming no colour sends.
+            self._attr_color_mode = ColorMode.COLOR_TEMP
+            self._attr_color_temp_kelvin = int(kelvin or DEFAULT_KELVIN)
+            self._attr_rgb_color = None
 
     @property
     def supported_color_modes(self) -> set[ColorMode]:
@@ -257,7 +296,7 @@ class CalibratedLight(LightEntity):
                 kelvin = rgb_to_kelvin(requested_rgb)
             else:
                 kelvin = kwargs.get(
-                    ATTR_COLOR_TEMP_KELVIN, self._attr_color_temp_kelvin or 2700
+                    ATTR_COLOR_TEMP_KELVIN, self._attr_color_temp_kelvin or DEFAULT_KELVIN
                 )
             if color_capable:
                 rgb, out_pct = profile.command_for_kelvin(kelvin, brightness_pct)
@@ -274,6 +313,7 @@ class CalibratedLight(LightEntity):
         was_on = self._attr_is_on and self.hass.states.is_state(self._target, STATE_ON)
         self._attr_brightness = int(round(brightness))
         self._attr_is_on = True
+        self._requested = True
         data["brightness_pct"] = out_pct
         transition = kwargs.get(ATTR_TRANSITION, DEFAULT_TRANSITION)
         if transition:

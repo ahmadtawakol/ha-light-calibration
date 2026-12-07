@@ -489,3 +489,96 @@ def test_red_and_green_do_not_collapse_into_the_same_orange():
         green = profile.command_for_rgb((0, 255, 0), 50)[0]
         assert red != green
         assert cm.rgb_to_hs(green)[0] > 90     # still recognisably green
+
+
+# -------------------------------------------- reading a fixture back as a request
+# What the calibrated light reports before anything has asked it for a colour:
+# the request that would have made it drive the fixture the way it is now.
+
+
+def measured_profile():
+    return CalibrationProfile(
+        [
+            CalibrationPoint(2000, 10, kelvin_offset=-150, tint=12, brightness_actual=14),
+            CalibrationPoint(2700, 40, kelvin_offset=-250, tint=20, brightness_actual=45),
+            CalibrationPoint(4000, 80, kelvin_offset=-400, tint=8, brightness_actual=85),
+        ],
+        [ColorPoint(h, 60, hue_shift=8, saturation=85) for h in COLOR_HUES],
+    )
+
+
+@pytest.mark.parametrize("kelvin", [2000, 2180, 2700, 3300, 4000, 5000])
+@pytest.mark.parametrize("brightness", [1, 40, 100])
+def test_a_white_command_reads_back_as_the_white_that_was_asked_for(kelvin, brightness):
+    profile = measured_profile()
+    sent = profile.command_for_kelvin(kelvin, brightness)[0]
+    read_kelvin, read_rgb = profile.request_for_command(sent, brightness)
+    assert read_rgb is None
+    # It drives the fixture exactly as the original request did ...
+    assert profile.command_for_kelvin(read_kelvin, brightness)[0] == sent
+    # ... and is that request, to within what an 8-bit colour can tell apart.
+    assert abs(read_kelvin - kelvin) <= 60
+
+
+def test_reading_back_undoes_the_kelvin_offset():
+    """Copying the fixture's colour would report the shifted kelvin instead."""
+    profile = CalibrationProfile([CalibrationPoint(2700, 40, kelvin_offset=-400)])
+    sent = profile.command_for_kelvin(2700, 40)[0]
+    assert cm.rgb_to_kelvin(sent) < 2400
+    assert abs(profile.request_for_command(sent, 40)[0] - 2700) <= 25
+
+
+def test_a_heavily_tinted_white_still_reads_back_as_a_white():
+    """Routed by the profile's own white path, not by the blackbody curve.
+
+    At -60% tint a corrected 4000K sits further from the blackbody curve than
+    the tolerance the forward path uses, so the cheaper test would call it a
+    colour and report the fixture as being in rgb mode.
+    """
+    profile = CalibrationProfile([CalibrationPoint(4000, 40, tint=-60)])
+    sent = profile.command_for_kelvin(4000, 40)[0]
+    assert cm.blackbody_distance(sent) > cm.WHITE_TOLERANCE
+    kelvin, rgb = profile.request_for_command(sent, 40)
+    assert rgb is None
+    assert abs(kelvin - 4000) <= 25
+
+
+def test_an_uncalibrated_white_reads_back_as_its_blackbody_temperature():
+    for kelvin in (2000, 2700, 4000):
+        sent = cm.kelvin_to_rgb(kelvin)
+        assert CalibrationProfile([]).request_for_command(sent, 50) == (
+            cm.rgb_to_kelvin(sent),
+            None,
+        )
+
+
+@pytest.mark.parametrize("hue", [0, 60, 120, 200, 300, 350])
+def test_a_colour_command_reads_back_as_the_colour_that_was_asked_for(hue):
+    """Red included: corrected to 85% saturation it sits within WHITE_TOLERANCE
+    of the warm end of the white path, and a fixed threshold called it a white."""
+    profile = measured_profile()
+    asked = cm.hs_to_rgb(hue, 100)
+    assert cm.blackbody_distance(asked) > cm.WHITE_TOLERANCE   # a colour going in
+    sent = profile.command_for_rgb(asked, 50)[0]
+    kelvin, read = profile.request_for_command(sent, 50)
+    assert kelvin is None
+    read_hue, read_sat = cm.rgb_to_hs(read)
+    gap = abs(read_hue - hue) % 360
+    assert min(gap, 360 - gap) <= 1.5
+    assert read_sat == pytest.approx(100, abs=2)
+
+
+def test_a_colour_passes_back_through_when_no_hues_were_measured():
+    profile = CalibrationProfile([CalibrationPoint(2700, 40, tint=20)])
+    for rgb in [(255, 0, 0), (0, 255, 0), (0, 0, 255)]:
+        assert profile.request_for_command(rgb, 50) == (None, rgb)
+
+
+@pytest.mark.parametrize("kelvin", [2000, 2700, 4000])
+def test_a_tunable_white_command_reads_back_as_the_kelvin_asked_for(kelvin):
+    profile = CalibrationProfile(
+        [CalibrationPoint(2000, 40, kelvin_offset=-200),
+         CalibrationPoint(4000, 40, kelvin_offset=-500)]
+    )
+    sent = profile.kelvin_command_for_kelvin(kelvin, 40)[0]
+    assert abs(profile.kelvin_for_kelvin_command(sent, 40) - kelvin) <= 5

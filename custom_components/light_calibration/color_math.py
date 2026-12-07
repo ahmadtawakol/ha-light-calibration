@@ -74,6 +74,11 @@ def rgb_to_kelvin(rgb: tuple[int, int, int]) -> float:
         a, b = _normalise(rgb), _normalise(kelvin_to_rgb(kelvin))
         return max(abs(x - y) for x, y in zip(a, b))
 
+    return nearest_kelvin(distance)
+
+
+def nearest_kelvin(distance) -> float:
+    """The kelvin that minimises ``distance(kelvin)``: a coarse scan, then a fine one."""
     best = MIN_KELVIN
     best_d = float("inf")
     for kelvin in range(MIN_KELVIN, MAX_KELVIN + 1, 100):   # coarse
@@ -100,6 +105,11 @@ def blackbody_distance(rgb: tuple[int, int, int]) -> float:
     nearest = kelvin_to_rgb(rgb_to_kelvin(rgb))
     a, b = _normalise(rgb), _normalise(nearest)
     return max(abs(x - y) for x, y in zip(a, b))
+
+
+def color_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    """How far apart two colours are, comparing hue only and ignoring level."""
+    return max(abs(x - y) for x, y in zip(_normalise(a), _normalise(b)))
 
 
 # Above this, treat the request as a real colour and leave its hue alone.
